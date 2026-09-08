@@ -93,4 +93,4 @@ The CUDA proofs are single-device on a local RTX 5090. They do **not** manufactu
 
 ## License
 
-MIT — see `LICENSE`.
+Apache License 2.0. Copyright 2026 Summon Software Labs. No telemetry transmission.

@@ -22,6 +22,10 @@ add_executable(wf_concurrency concurrency.cpp)
 target_link_libraries(wf_concurrency PRIVATE WorkloadFabric::WorkloadFabric)
 add_test(NAME wf_concurrency COMMAND wf_concurrency)
 
+add_executable(wf_regression test_regression.cpp)
+target_link_libraries(wf_regression PRIVATE WorkloadFabric::WorkloadFabric)
+add_test(NAME wf_regression COMMAND wf_regression)
+
 add_executable(wf_mp_proof mp_proof.cpp)
 target_link_libraries(wf_mp_proof PRIVATE WorkloadFabric::WorkloadFabric)
 add_test(NAME wf_mp_proof COMMAND wf_mp_proof $<TARGET_FILE:wf_worker>)

@@ -152,6 +152,9 @@ Outcome Workload::reportProgress(ExecutionEpisodeId episode, ExecutionEpisodeGen
   if (!ep) return Outcome::REJECT_EPISODE_INELIGIBLE;
   if (episodeGen != ep->generation) { if (explain) { explain->outcome = Outcome::REJECT_STALE_EPISODE; explain->detail = "stale episode generation"; } return Outcome::REJECT_STALE_EPISODE; }
   if (!ep->authoritative) { if (explain) { explain->outcome = Outcome::REJECT_EPISODE_INELIGIBLE; explain->detail = "episode not authoritative"; } return Outcome::REJECT_EPISODE_INELIGIBLE; }
+  // An episode whose worker was declared lost stays the current episode until a
+  // restart replaces it, but its incarnation no longer reports progress.
+  if (ep->workerLost || ep->state == EpisodeState::LOST) { if (explain) { explain->outcome = Outcome::REJECT_STALE_BOOT; explain->detail = "episode's worker was declared lost"; } return Outcome::REJECT_STALE_BOOT; }
   if (cancelledFinal_ || isCancelling(state_)) return Outcome::REJECT_CANCELLED;
   if (isTerminal(state_)) return Outcome::REJECT_TERMINAL;
   // A double-count or over-commit past a KNOWN total is rejected, never trusted.
@@ -245,7 +248,11 @@ Outcome Workload::onWorkerLost(WorkerId worker, WorkerBootId boot, WorkloadGener
 }
 
 Outcome Workload::markEpisodeCompleted(ExecutionEpisodeId id, Explanation* explain) {
-  for (auto& e : episodes_) if (e.id == id) { e.completed = true; e.state = EpisodeState::COMPLETED; return Outcome::ALLOW; }
+  for (auto& e : episodes_) if (e.id == id) {
+    // A lost worker's completion report does not count (see reportProgress).
+    if (e.workerLost || e.state == EpisodeState::LOST) { if (explain) explain->outcome = Outcome::REJECT_STALE_BOOT; return Outcome::REJECT_STALE_BOOT; }
+    e.completed = true; e.state = EpisodeState::COMPLETED; return Outcome::ALLOW;
+  }
   if (explain) explain->outcome = Outcome::REJECT_EPISODE_INELIGIBLE;
   return Outcome::REJECT_EPISODE_INELIGIBLE;
 }

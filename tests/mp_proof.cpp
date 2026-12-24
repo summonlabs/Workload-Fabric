@@ -166,7 +166,14 @@ void testPrimaryScenario() {
 
   // shutdown workers.
   Message sd; sd.type = MsgType::SHUTDOWN;
-  if (pb) { sendMsg(pb, sd); pb->close(); delete pb; }
+  if (pb) {
+    CHECK(sendMsg(pb, sd));
+    // The worker ends by itself, and cleanly.
+    DWORD code = 1;
+    CHECK(B.h != nullptr && WaitForSingleObject(B.h, INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(B.h, &code) != 0);
+    CHECK(code == 0);
+    pb->close(); delete pb;
+  }
   if (pa) { pa->close(); delete pa; }
   killProc(B); killProc(A);
   listener->close(); delete listener;

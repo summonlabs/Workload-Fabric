@@ -26,6 +26,13 @@ add_executable(wf_regression test_regression.cpp)
 target_link_libraries(wf_regression PRIVATE WorkloadFabric::WorkloadFabric)
 add_test(NAME wf_regression COMMAND wf_regression)
 
-add_executable(wf_mp_proof mp_proof.cpp)
-target_link_libraries(wf_mp_proof PRIVATE WorkloadFabric::WorkloadFabric)
-add_test(NAME wf_mp_proof COMMAND wf_mp_proof $<TARGET_FILE:wf_worker>)
+add_executable(wf_contract test_contract.cpp)
+target_link_libraries(wf_contract PRIVATE WorkloadFabric::WorkloadFabric)
+add_test(NAME wf_contract COMMAND wf_contract)
+
+# The multi-process proof starts the worker program, which is one of the tools.
+if(TARGET wf_worker)
+  add_executable(wf_mp_proof mp_proof.cpp)
+  target_link_libraries(wf_mp_proof PRIVATE WorkloadFabric::WorkloadFabric)
+  add_test(NAME wf_mp_proof COMMAND wf_mp_proof $<TARGET_FILE:wf_worker>)
+endif()

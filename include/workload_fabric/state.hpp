@@ -207,6 +207,10 @@ inline constexpr TransitionEdge kTransitionTable[] = {
   {WorkloadState::CANCELLING, WorkloadState::CANCELLED},
   {WorkloadState::CANCELLING, WorkloadState::COMPLETED},             // completion committed before cancel
 
+  {WorkloadState::FAILED_RECOVERABLE, WorkloadState::RESTART_PENDING},
+  {WorkloadState::FAILED_RECOVERABLE, WorkloadState::FAILED_TERMINAL},
+  {WorkloadState::FAILED_RECOVERABLE, WorkloadState::CANCELLATION_REQUESTED},
+
   {WorkloadState::COMPLETING, WorkloadState::COMPLETED},
   {WorkloadState::COMPLETING, WorkloadState::FAILED_RECOVERABLE},
   {WorkloadState::COMPLETING, WorkloadState::FAILED_TERMINAL},

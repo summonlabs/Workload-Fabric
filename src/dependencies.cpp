@@ -11,6 +11,7 @@ std::string_view dependencyReadyName(DependencyReady r) noexcept { return static
 std::string_view dependencyStatusName(DependencyStatus s) noexcept { return static_cast<std::size_t>(s) < 5 ? kDepSt[static_cast<std::size_t>(s)] : "INVALID"; }
 
 Outcome DependencySet::define(const DependencyDef& d) noexcept {
+  if (!d.dependsOn.valid() || d.requirement > DependencyRequirement::OPTIONAL || d.readyWhen > DependencyReady::ARTIFACT_READY) return Outcome::REJECT_UNKNOWN_DEPENDENCY;
   defs_.push_back(d);
   states_.emplace_back();
   gen_ = next(gen_);
@@ -22,6 +23,8 @@ Outcome DependencySet::clear() noexcept {
 }
 Outcome DependencySet::setStatus(std::size_t index, DependencyStatus status, DependencyGeneration observed) noexcept {
   if (index >= states_.size()) return Outcome::REJECT_UNKNOWN_DEPENDENCY;
+  if (status > DependencyStatus::STALE) return Outcome::REJECT_UNKNOWN;
+  if (!observed.valid()) return Outcome::REJECT_STALE_DEPENDENCY;  // an observation names its generation
   // Reject a downgrade reported by a stale observer: if a later generation already
   // observed this dependency, an older observed generation must not overwrite it.
   if (observed.toU64() < states_[index].observedGeneration.toU64()) return Outcome::REJECT_STALE_DEPENDENCY;

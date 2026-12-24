@@ -53,6 +53,9 @@ int main() {
   std::printf("recovered: state=%s gen=%llu id=%llu\n", std::string(workloadStateName(r.state())).c_str(), (unsigned long long)r.generation().toU64(), (unsigned long long)r.id().toU64());
   // Also persist to a file so the wf_inspect tool can decode it.
   FILE* f = std::fopen("wf-example-1.bin", "wb");
-  if (f) { std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f); std::printf("persisted to wf-example-1.bin (%zu bytes)\n", bytes.size()); }
-  return 0;
+  if (!f) { std::fprintf(stderr, "cannot write wf-example-1.bin\n"); return 1; }
+  const bool written = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+  if (std::fclose(f) != 0 || !written) { std::fprintf(stderr, "cannot write wf-example-1.bin\n"); return 1; }
+  std::printf("persisted to wf-example-1.bin (%zu bytes)\n", bytes.size());
+  return isAllow(st) && r.state() == WorkloadState::COMPLETED && r.progress().completed == 7 ? 0 : 1;
 }

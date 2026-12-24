@@ -24,6 +24,11 @@ class ReferenceExecutionFabric : public ExecutionFabric {
   // test hook: report an authoritative completion for an episode.
   void reportCompletionForTest(const ExecutionEpisodeId& episode, std::uint64_t attemptGen);
  private:
+  // The entry whose current attempt the handle names.
+  struct Entry;
+  Entry* current(const ExecutionHandle& handle);
+  Outcome change(const ExecutionHandle& handle, bool (*from)(ExecutionState), ExecutionState to);
+  std::uint64_t boots_ = 0;
   struct Entry { ExecutionHandle handle; ExecutionState state = ExecutionState::DISPATCHED; bool completed=false; };
   std::map<ExecutionEpisodeId, Entry> entries_;
   std::mutex mtx_;

@@ -42,7 +42,7 @@ class Priority {
 
   // Preemption eligibility: CRITICAL/SYSTEM and non-preemptible workloads are
   // never preempted by definition of this runtime's contract.
-  bool mayBePreempted() const noexcept { return preemptible_ && !protected_; }
+  bool mayBePreempted() const noexcept { return preemptible_ && !protected_ && baseTier_ < PriorityTier::CRITICAL; }
 
   void setProtected(bool b) noexcept { protected_ = b; }
   void setForTest(int base, int promotion) noexcept { baseValue_ = base; promotion_ = promotion; }

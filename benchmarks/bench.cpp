@@ -4,6 +4,7 @@
 #include "workload_fabric/protocol.hpp"
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <thread>
 #include <vector>
@@ -18,6 +19,26 @@ static Policy pol() {
   p.migration.eligibility = MigrationEligibility::CHECKPOINT_AND_RESUME;
   p.generation = PolicyGeneration::fromU64(1);
   return p;
+}
+
+// A benchmark of an operation that was refused would measure nothing.
+static void need(bool ok, const char* what) {
+  if (!ok) { std::fprintf(stderr, "benchmark setup failed: %s\n", what); std::exit(1); }
+}
+
+static Workload readyWorkload() {
+  Workload w = Workload::create(WorkloadId(1), "n", "i");
+  w.setPolicyForTest(pol());
+  need(isAllow(w.transition(WorkloadState::VALIDATING, w.generation(), "v")), "validate");
+  need(isAllow(w.settle(w.generation())), "settle");
+  return w;
+}
+
+static Workload runningWorkload() {
+  Workload w = readyWorkload();
+  need(isAllow(w.startEpisode(ExecutionEpisodeId(1), OwnerId(1), OwnerGeneration::fromU64(1), true)), "start");
+  need(isAllow(w.admitDispatch(ExecutionEpisodeId(1), WorkerId(1), WorkerBootId(1))), "dispatch");
+  return w;
 }
 
 static double nsPer(std::uint64_t iters, const std::function<void()>& fn) {
@@ -64,16 +85,15 @@ int main() {
     w.dependencies().setIdForTest(DependencySetId(20));
     w.dependencies().addDefForTest({WorkloadId(2), DependencyRequirement::REQUIRED, DependencyReady::COMPLETED, ""});
     w.dependencies().setStatus(0, DependencyStatus::SATISFIED, DependencyGeneration::fromU64(1));
+    need(isAllow(w.transition(WorkloadState::VALIDATING, w.generation(), "v")) && isAllow(w.settle(w.generation())), "readiness");
     report("lifecycle.settle/readiness", nsPer(N, [&] { (void)w.settle(w.generation()); }));
   }
 
   // progress ingestion
   {
-    Workload w = Workload::create(WorkloadId(1), "n", "i");
-    w.setPolicyForTest(pol());
-    w.startEpisode(ExecutionEpisodeId(1), OwnerId(1), OwnerGeneration::fromU64(1), true);
-    w.admitDispatch(ExecutionEpisodeId(1), WorkerId(1), WorkerBootId(1));
+    Workload w = runningWorkload();
     report("progress.ingestion", nsPer(N, [&] { (void)w.reportProgress(ExecutionEpisodeId(1), ExecutionEpisodeGeneration::fromU64(1), 1, true); }));
+    need(w.progress().completed == static_cast<std::uint64_t>(N), "progress");
   }
 
   // resource-contract evaluation
@@ -93,24 +113,19 @@ int main() {
 
   // episode creation
   {
-    WorkloadEngine eng;
-    (void)eng.create(WorkloadId::fromU64(1), "n", "i", pol());
-    (void)eng.addResourceRequirement(WorkloadId::fromU64(1), {ResourceKind::ACCELERATOR_COUNT, NeedLevel::REQUIRED, 1, 0, ""});
-    auto gen = eng.snapshot(WorkloadId::fromU64(1)).contract().generation();
-    (void)eng.applyGrant(WorkloadId::fromU64(1), {ResourceContractId(10), gen, GrantStatus::GRANTED, {{ResourceKind::ACCELERATOR_COUNT, 1, "g"}}, false});
-    (void)eng.settle(WorkloadId::fromU64(1));
+    std::vector<Workload> waiting(static_cast<std::size_t>(N), readyWorkload());
+    std::size_t started = 0;
+    std::size_t next = 0;
     report("episode.create", nsPer(N, [&] {
-      auto r = eng.startEpisode(WorkloadId::fromU64(1), OwnerId(1), OwnerGeneration::fromU64(1));
-      (void)r;
+      if (isAllow(waiting[next++].startEpisode(ExecutionEpisodeId(1), OwnerId(1), OwnerGeneration::fromU64(1), true))) ++started;
     }));
+    need(started == waiting.size(), "episode.create");
   }
 
   // restart planning
   {
-    Workload w = Workload::create(WorkloadId(1), "n", "i");
-    w.setPolicyForTest(pol());
-    w.startEpisode(ExecutionEpisodeId(1), OwnerId(1), OwnerGeneration::fromU64(1), true);
-    w.onWorkerLost(WorkerId(1), WorkerBootId(1), w.generation());
+    Workload w = runningWorkload();
+    need(isAllow(w.onWorkerLost(WorkerId(1), WorkerBootId(1), w.generation())), "worker loss");
     report("restart.plan", nsPer(N, [&] {
       // note: consumes slots but bounded by maxRestarts; measure the rejection path
       (void)w.explainRestartAllowed();
@@ -119,21 +134,19 @@ int main() {
 
   // terminal transition
   {
-    Workload w = Workload::create(WorkloadId(1), "n", "i");
+    Workload w = readyWorkload();
     // measure a terminal transition rejection (already terminal) - cheap guard
-    (void)w.transition(WorkloadState::COMPLETED, w.generation(), "x");
+    need(isAllow(w.completeCancellation(w.generation())), "cancel");
     report("lifecycle.terminal-guard", nsPer(N, [&] { (void)w.transition(WorkloadState::RUNNING, w.generation(), "x"); }));
   }
 
   // persistence save/recover
   {
-    Workload w = Workload::create(WorkloadId(1), "n", "i");
-    w.setPolicyForTest(pol());
-    w.startEpisode(ExecutionEpisodeId(1), OwnerId(1), OwnerGeneration::fromU64(1), true);
+    Workload w = runningWorkload();
     w.reportProgress(ExecutionEpisodeId(1), ExecutionEpisodeGeneration::fromU64(1), 5, true);
     auto bytes = encodeWorkload(w);
     report("persistence.encode", nsPer(N, [&] { (void)encodeWorkload(w); }));
-    report("persistence.decode", nsPer(N, [&] { Outcome st; (void)decodeWorkload(bytes, st); }));
+    report("persistence.decode", nsPer(N, [&] { Outcome st; (void)decodeWorkload(bytes, st); need(isAllow(st), "decode"); }));
   }
 
   // protocol encode/decode

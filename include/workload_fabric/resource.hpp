@@ -53,9 +53,9 @@ struct ResourceRequirement {
 
   bool satisfies(double v) const noexcept {
     if (level == NeedLevel::PROHIBITED) return v == 0.0;
-    if (v < minValue) return false;
-    if (maxValue > 0.0 && v > maxValue) return false;
-    return true;
+    if (!(v >= minValue)) return false;   // also refuses NaN
+    if (maxValue > 0.0) return v <= maxValue;
+    return minValue == 0.0 || v == minValue;
   }
 };
 
@@ -106,6 +106,8 @@ class ResourceContract {
   // it to bind; a grant referencing a stale generation is recorded but STALE.
   Outcome applyGrant(ResourceGrant g) noexcept;
   Outcome releaseGrant(ResourceContractGeneration expecting) noexcept;
+  // True while the grant binds the current contract generation.
+  bool grantLive() const noexcept;
 
   // True if every REQUIRED requirement is satisfied by the current grant.
   bool satisfied() const noexcept;
@@ -124,6 +126,9 @@ class ResourceContract {
   void setIdForTest(ResourceContractId id) noexcept { id_ = id; }
 
  private:
+  bool meets(const ResourceRequirement& req) const noexcept;
+  void advance() noexcept;
+
   ResourceContractId           id_;
   ResourceContractGeneration   generation_;
   std::vector<ResourceRequirement> reqs_;

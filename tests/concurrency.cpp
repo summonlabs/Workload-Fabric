@@ -50,6 +50,7 @@ void raceProgressRestart() {
     }
   });
   std::thread restartThread([&] {
+    while (totalProgress.load() == 0) std::this_thread::yield();  // the race needs both sides running
     for (int i = 0; i < 2000; ++i) {
       auto w = eng.snapshot(WorkloadId::fromU64(90));
       if (w.state() == WorkloadState::RUNNING) {

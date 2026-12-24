@@ -20,6 +20,7 @@ bool Progress::advance(std::uint64_t delta, bool durable) noexcept {
 
 bool Progress::reconcile(std::uint64_t recovered, bool durable, ProgressProvenance prov) noexcept {
   if (monotonic && recovered < completed) return false;  // would regress
+  if (totalKind == TotalKind::KNOWN && recovered > total) return false;  // past the known total
   completed = recovered;
   provenance = prov;
   if (durable) checkpointed = recovered;

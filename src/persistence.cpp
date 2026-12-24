@@ -1,10 +1,89 @@
 #include "workload_fabric/persistence.hpp"
+#include <algorithm>
+#include <atomic>
+#include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <filesystem>
+#include <limits>
 #include <system_error>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef OPTIONAL
+#else
+#include <unistd.h>
+#endif
+
 namespace wf {
+
+namespace {
+
+bool write_and_flush(const std::filesystem::path& path, const std::vector<std::uint8_t>& data) {
+#ifdef _WIN32
+    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    for (std::size_t done = 0; ok && done < data.size();) {
+        const std::size_t left = data.size() - done;
+        const DWORD part = left > (1u << 30) ? (1u << 30) : static_cast<DWORD>(left);
+        DWORD written = 0;
+        ok = ::WriteFile(h, data.data() + done, part, &written, nullptr) != 0 && written == part;
+        done += written;
+    }
+    ok = ok && ::FlushFileBuffers(h) != 0;
+    return ::CloseHandle(h) != 0 && ok;
+#else
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr) return false;
+    bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    ok = std::fflush(f) == 0 && ok;
+    ok = ::fsync(::fileno(f)) == 0 && ok;
+    return std::fclose(f) == 0 && ok;
+#endif
+}
+
+bool replace(const std::filesystem::path& from, const std::filesystem::path& to) {
+#ifdef _WIN32
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        if (::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) return true;
+        // Another process that has the file open delays the replacement.
+        const DWORD code = ::GetLastError();
+        if (code != ERROR_SHARING_VIOLATION && code != ERROR_ACCESS_DENIED) return false;
+        ::Sleep(10);
+    }
+    return false;
+#else
+    std::error_code ec;
+    std::filesystem::rename(from, to, ec);
+    return !ec;
+#endif
+}
+
+unsigned long process_number() {
+#ifdef _WIN32
+    return ::GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
+
+// "wf-<id>.bin", exactly as FileStateStore names its records.
+std::optional<WorkloadId> idOf(const std::string& file) {
+  if (file.size() < 8 || file.rfind("wf-", 0) != 0 || file.compare(file.size() - 4, 4, ".bin") != 0) return std::nullopt;
+  std::uint64_t id = 0;
+  const char* first = file.data() + 3;
+  const char* last = file.data() + file.size() - 4;
+  const auto r = std::from_chars(first, last, id);
+  if (r.ec != std::errc{} || r.ptr != last || id == 0 || std::to_string(id).size() != static_cast<std::size_t>(last - first)) return std::nullopt;
+  return WorkloadId::fromU64(id);
+}
+
+}  // namespace
 
 std::uint32_t under(WorkloadState s) { return static_cast<std::uint32_t>(s); }
 std::uint32_t under(EpisodeState s) { return static_cast<std::uint32_t>(s); }
@@ -135,6 +214,13 @@ static bool readEnum(detail::Reader& r, std::uint8_t maxV, F&& set, Outcome& sta
   return true;
 }
 
+// A flag is stored as 0 or 1; anything else is damage.
+static bool readFlag(detail::Reader& r) {
+  const std::uint8_t v = r.u8();
+  if (v > 1) throw detail::CodecError("invalid flag");
+  return v != 0;
+}
+
 Workload Workload::decode(detail::Reader& r, Outcome& status) {
   Workload w;
   status = Outcome::ALLOW;
@@ -148,25 +234,28 @@ Workload Workload::decode(detail::Reader& r, Outcome& status) {
   if (!readEnum(r, 6, [&](std::uint8_t v){ w.policy_.restart.kind = static_cast<RestartKind>(v); }, status)) return {};
   w.policy_.restart.maxRestarts = r.u32();
   w.policy_.restart.maxRecoverySeconds = r.u32();
-  w.policy_.restart.carryProgressForward = r.u8() != 0;
-  w.policy_.restart.carryCheckpoint = r.u8() != 0;
+  w.policy_.restart.carryProgressForward = readFlag(r);
+  w.policy_.restart.carryCheckpoint = readFlag(r);
   if (!readEnum(r, 3, [&](std::uint8_t v){ w.policy_.completion.kind = static_cast<CompletionKind>(v); }, status)) return {};
   w.policy_.completion.requiredUnits = r.u32();
-  w.policy_.completion.requireDurableArtifact = r.u8() != 0;
-  w.policy_.completion.allowZeroWorkCompletion = r.u8() != 0;
+  w.policy_.completion.requireDurableArtifact = readFlag(r);
+  w.policy_.completion.allowZeroWorkCompletion = readFlag(r);
   if (!readEnum(r, 2, [&](std::uint8_t v){ w.policy_.migration.eligibility = static_cast<MigrationEligibility>(v); }, status)) return {};
-  w.policy_.migration.requireCheckpoint = r.u8() != 0;
-  w.policy_.migration.requireQuiescence = r.u8() != 0;
-  w.policy_.migration.allowLossy = r.u8() != 0;
-  w.policy_.suspension.allowed = r.u8() != 0;
-  w.policy_.suspension.requireDurableState = r.u8() != 0;
+  w.policy_.migration.requireCheckpoint = readFlag(r);
+  w.policy_.migration.requireQuiescence = readFlag(r);
+  w.policy_.migration.allowLossy = readFlag(r);
+  w.policy_.suspension.allowed = readFlag(r);
+  w.policy_.suspension.requireDurableState = readFlag(r);
   w.policy_.suspension.maxSuspendedSeconds = r.u32();
-  w.policy_.suspension.releaseResourcesWhileSuspended = r.u8() != 0;
+  w.policy_.suspension.releaseResourcesWhileSuspended = readFlag(r);
   if (!readEnum(r, 1, [&](std::uint8_t v){ w.policy_.cancelRace = static_cast<CancelRaceSemantics>(v); }, status)) return {};
   w.policy_.generation = PolicyGeneration::fromU64(r.u64());
 
-  w.contract_ = ResourceContract(ResourceContractId::fromU64(r.u64()), ResourceContractGeneration::fromU64(r.u64()));
+  const std::uint64_t contractId = r.u64();   // read one by one: the order of arguments is not fixed
+  const std::uint64_t contractGeneration = r.u64();
+  w.contract_ = ResourceContract(ResourceContractId::fromU64(contractId), ResourceContractGeneration::fromU64(contractGeneration));
   std::uint32_t nr = r.u32();
+  if (nr > r.remaining()) { status = Outcome::REJECT_UNKNOWN; return {}; }
   std::vector<ResourceRequirement> reqs;
   reqs.reserve(nr);
   for (std::uint32_t i = 0; i < nr; ++i) {
@@ -183,23 +272,27 @@ Workload Workload::decode(detail::Reader& r, Outcome& status) {
   g.contractId = ResourceContractId::fromU64(r.u64());
   g.contractGeneration = ResourceContractGeneration::fromU64(r.u64());
   if (!readEnum(r, 5, [&](std::uint8_t v){ g.status = static_cast<GrantStatus>(v); }, status)) return {};
-  g.released = r.u8() != 0;
+  g.released = readFlag(r);
   std::uint32_t nb = r.u32();
   for (std::uint32_t i = 0; i < nb; ++i) { ResourceBinding b; if (!readEnum(r, 16, [&](std::uint8_t v){ b.kind = static_cast<ResourceKind>(v); }, status)) return {}; b.amount = r.f64(); if (!std::isfinite(b.amount) || b.amount < 0) { status = Outcome::REJECT_UNKNOWN; return {}; } b.qualifier = r.str(); g.bindings.push_back(std::move(b)); }
   w.contract_.setGrantForTest(std::move(g));
 
-  w.deps_ = DependencySet(DependencySetId::fromU64(r.u64()), DependencyGeneration::fromU64(r.u64()));
+  const std::uint64_t dependencySetId = r.u64();
+  const std::uint64_t dependencyGeneration = r.u64();
+  w.deps_ = DependencySet(DependencySetId::fromU64(dependencySetId), DependencyGeneration::fromU64(dependencyGeneration));
   std::uint32_t nd = r.u32();
   for (std::uint32_t i = 0; i < nd; ++i) { DependencyDef d; d.dependsOn = WorkloadId::fromU64(r.u64()); if (!readEnum(r, 1, [&](std::uint8_t v){ d.requirement = static_cast<DependencyRequirement>(v); }, status)) return {}; if (!readEnum(r, 2, [&](std::uint8_t v){ d.readyWhen = static_cast<DependencyReady>(v); }, status)) return {}; d.artifactKey = r.str(); w.deps_.addDefForTest(d); }
   std::uint32_t ns = r.u32();
+  if (ns != nd) { status = Outcome::REJECT_UNKNOWN; return {}; }
   for (std::uint32_t i = 0; i < ns; ++i) { DependencyState s; if (!readEnum(r, 4, [&](std::uint8_t v){ s.status = static_cast<DependencyStatus>(v); }, status)) return {}; s.observedGeneration = DependencyGeneration::fromU64(r.u64()); s.detail = r.str(); w.deps_.setStateForTest(i, std::move(s)); }
 
   w.priority_.setBase(PriorityClass::fromU64(r.u64()), PriorityTier::NORMAL, 0);
   w.priority_.setPriorityGen(PriorityGeneration::fromU64(r.u64()));
   if (!readEnum(r, 5, [&](std::uint8_t v){ w.priority_.setBaseTier(static_cast<PriorityTier>(v)); }, status)) return {};
   auto baseV = r.i64(); auto promo = r.i64();
+  if (baseV < std::numeric_limits<int>::min() || baseV > std::numeric_limits<int>::max() || promo < std::numeric_limits<int>::min() || promo > std::numeric_limits<int>::max()) { status = Outcome::REJECT_UNKNOWN; return {}; }
   w.priority_.setPriorityInts(static_cast<int>(baseV), static_cast<int>(promo));
-  auto starved = r.u8() != 0; auto preemptible = r.u8() != 0; auto protectedFlag = r.u8() != 0;
+  auto starved = readFlag(r); auto preemptible = readFlag(r); auto protectedFlag = readFlag(r);
   w.priority_.setFlagsForTest(starved, preemptible, protectedFlag);
 
   w.progress_.completed = r.u64();
@@ -208,7 +301,7 @@ Workload Workload::decode(detail::Reader& r, Outcome& status) {
   w.progress_.checkpointed = r.u64();
   if (!readEnum(r, 3, [&](std::uint8_t v){ w.progress_.provenance = static_cast<ProgressProvenance>(v); }, status)) return {};
   w.progress_.lastAuthoritativeGeneration = r.u64();
-  w.progress_.monotonic = r.u8() != 0;
+  w.progress_.monotonic = readFlag(r);
 
   w.owner_ = OwnerId::fromU64(r.u64());
   w.ownerGeneration_ = OwnerGeneration::fromU64(r.u64());
@@ -218,9 +311,9 @@ Workload Workload::decode(detail::Reader& r, Outcome& status) {
   w.migrationId_ = MigrationId::fromU64(r.u64());
   w.migrationGen_ = MigrationGeneration::fromU64(r.u64());
   w.completionGen_ = CompletionGeneration::fromU64(r.u64());
-  w.cancellationRequested_ = r.u8() != 0;
-  w.cancelledFinal_ = r.u8() != 0;
-  w.cancellationWasRejected_ = r.u8() != 0;
+  w.cancellationRequested_ = readFlag(r);
+  w.cancelledFinal_ = readFlag(r);
+  w.cancellationWasRejected_ = readFlag(r);
   w.lastRestartReason_ = r.str();
   w.lastSourceEpisode_ = ExecutionEpisodeId::fromU64(r.u64());
 
@@ -238,9 +331,9 @@ Workload Workload::decode(detail::Reader& r, Outcome& status) {
     ep.progress.completed = r.u64(); if (!readEnum(r, 1, [&](std::uint8_t v){ ep.progress.totalKind = static_cast<TotalKind>(v); }, status)) return {};
     ep.progress.total = r.u64(); ep.progress.checkpointed = r.u64();
     if (!readEnum(r, 3, [&](std::uint8_t v){ ep.progress.provenance = static_cast<ProgressProvenance>(v); }, status)) return {};
-    ep.progress.lastAuthoritativeGeneration = r.u64(); ep.progress.monotonic = r.u8() != 0;
+    ep.progress.lastAuthoritativeGeneration = r.u64(); ep.progress.monotonic = readFlag(r);
     ep.intent = r.str();
-    ep.authoritative = r.u8() != 0; ep.failed = r.u8() != 0; ep.cancelled = r.u8() != 0; ep.completed = r.u8() != 0; ep.workerLost = r.u8() != 0;
+    ep.authoritative = readFlag(r); ep.failed = readFlag(r); ep.cancelled = readFlag(r); ep.completed = readFlag(r); ep.workerLost = readFlag(r);
     w.episodes_.push_back(std::move(ep));
   }
   std::uint32_t nh = r.u32();
@@ -255,6 +348,8 @@ Workload Workload::decode(detail::Reader& r, Outcome& status) {
 
   // Reject trailing garbage.
   if (!r.empty()) { status = Outcome::REJECT_UNKNOWN; return {}; }
+  // Reject impossible: more than one episode with progress authority.
+  if (std::count_if(w.episodes_.begin(), w.episodes_.end(), [](const Episode& e) { return e.authoritative; }) > 1) { status = Outcome::REJECT_UNKNOWN; return {}; }
   // Reject impossible: invalid identity or zero generation.
   if (!w.id_.valid() || w.generation_.toU64() == 0 || w.revision_.toU64() == 0) { status = Outcome::REJECT_UNKNOWN; return {}; }
   return w;
@@ -285,9 +380,10 @@ Workload decodeWorkload(const std::vector<std::uint8_t>& data, Outcome& status) 
     fr.raw(payload.data(), static_cast<std::size_t>(payloadLen));
     std::uint64_t stored = fr.u64();
     if (stored != detail::fnv1a64(payload.data(), payload.size())) { status = Outcome::REJECT_UNKNOWN; return {}; }
+    if (!fr.empty()) { status = Outcome::REJECT_UNKNOWN; return {}; }  // trailing garbage
     detail::Reader pr(payload);
     return Workload::decode(pr, status);
-  } catch (detail::CodecError const&) {
+  } catch (std::exception const&) {
     status = Outcome::REJECT_UNKNOWN;
     return {};
   }
@@ -301,21 +397,31 @@ std::string FileStateStore::filePath(WorkloadId id) const {
 }
 
 Outcome FileStateStore::save(const Workload& wl) {
+  if (!wl.id().valid()) return Outcome::REJECT_UNKNOWN;
   std::error_code ec;
   std::filesystem::create_directories(dir_, ec);
   if (ec) return Outcome::REJECT_UNKNOWN;
-  auto bytes = encodeWorkload(wl);
-  std::ofstream ofs(filePath(wl.id()), std::ios::binary | std::ios::trunc);
-  if (!ofs) return Outcome::REJECT_UNKNOWN;
-  ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-  if (!ofs) return Outcome::REJECT_UNKNOWN;
-  return Outcome::ALLOW;
+  // The record is written beside the old one and replaces it only when complete.
+  static std::atomic<unsigned long> counter{0};
+  const std::filesystem::path target = filePath(wl.id());
+  std::filesystem::path temp = target;
+  temp += ".tmp-" + std::to_string(process_number()) + "-" + std::to_string(counter.fetch_add(1));
+  if (write_and_flush(temp, encodeWorkload(wl)) && replace(temp, target)) return Outcome::ALLOW;
+  std::filesystem::remove(temp, ec);
+  return Outcome::REJECT_UNKNOWN;
 }
 
 LoadResult FileStateStore::load(WorkloadId id) {
   LoadResult r;
   std::ifstream ifs(filePath(id), std::ios::binary | std::ios::ate);
-  if (!ifs) { r.outcome = Outcome::REJECT_WORKLOAD_NOT_FOUND; r.error = "file not found"; return r; }
+  if (!ifs) {
+    // A record that is there and cannot be opened is not a missing workload.
+    std::error_code ec;
+    const bool missing = !std::filesystem::exists(filePath(id), ec) && !ec;
+    r.outcome = missing ? Outcome::REJECT_WORKLOAD_NOT_FOUND : Outcome::REJECT_UNKNOWN;
+    r.error = missing ? "file not found" : "file cannot be read";
+    return r;
+  }
   auto size = ifs.tellg();
   if (size < 0) { r.outcome = Outcome::REJECT_UNKNOWN; r.error = "bad stream"; return r; }
   std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
@@ -324,6 +430,7 @@ LoadResult FileStateStore::load(WorkloadId id) {
   Outcome st = Outcome::UNKNOWN;
   Workload wl = decodeWorkload(data, st);
   if (!isAllow(st)) { r.outcome = st; r.error = "corrupt/truncated record"; return r; }
+  if (wl.id() != id) { r.outcome = Outcome::REJECT_CROSS_WORKLOAD; r.error = "record of another workload"; return r; }
   r.workload = std::move(wl); r.outcome = Outcome::ALLOW;
   return r;
 }
@@ -332,11 +439,9 @@ std::vector<WorkloadId> FileStateStore::listIds() const {
   std::vector<WorkloadId> out;
   std::error_code ec;
   for (auto& ent : std::filesystem::directory_iterator(dir_, ec)) {
-    auto fn = ent.path().filename().string();
-    if (fn.rfind("wf-", 0) == 0 && fn.size() > 5) {
-      try { auto id = std::stoull(fn.substr(3, fn.size() - 7)); out.push_back(WorkloadId::fromU64(id)); } catch (...) {}
-    }
+    if (auto id = idOf(ent.path().filename().string())) out.push_back(*id);
   }
+  std::sort(out.begin(), out.end());
   return out;
 }
 
@@ -347,6 +452,7 @@ bool FileStateStore::remove(WorkloadId id) {
 
 // ---- MemoryStateStore -----------------------------------------------------
 Outcome MemoryStateStore::save(const Workload& wl) {
+  if (!wl.id().valid()) return Outcome::REJECT_UNKNOWN;
   for (auto& p : records_) if (p.first == wl.id()) { p.second = encodeWorkload(wl); return Outcome::ALLOW; }
   records_.emplace_back(wl.id(), encodeWorkload(wl));
   return Outcome::ALLOW;

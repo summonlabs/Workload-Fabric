@@ -40,6 +40,7 @@ Message decodeMessage(const std::uint8_t* p, std::size_t n) {
     m.flag2 = body.u8() != 0;
     m.payload = body.str();
     m.extra = body.str();
+    if (!body.empty()) throw ProtocolError("trailing bytes");
     return m;
   } catch (detail::CodecError const& e) {
     throw ProtocolError(e.what());

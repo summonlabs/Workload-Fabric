@@ -140,7 +140,12 @@ class Workload {
   Outcome requestSuspend(WorkloadGeneration expecting, Explanation* explain = nullptr);
   Outcome requestResume(WorkloadGeneration expecting, Explanation* explain = nullptr);
   Outcome requestMigration(WorkloadGeneration expecting, Explanation* explain = nullptr);
-  Outcome commitMigration(WorkloadGeneration expecting, WorkerId targetWorker, WorkerBootId targetBoot, Explanation* explain = nullptr);
+  Outcome commitMigration(WorkloadGeneration expecting, WorkerId targetWorker, WorkerBootId targetBoot, Explanation* explain = nullptr, ExecutionEpisodeId targetEpisode = {});
+
+  // A coordinator took this workload over from durable state: the epoch advances,
+  // and the recorded worker of a running episode is not trusted until
+  // admitDispatch() names the same worker and boot again (REVALIDATION_REQUIRED).
+  void onCoordinatorRestart() noexcept;
 
   // ---- persistence codec -----------------------------------------------
   void encode(detail::Writer& w) const;
@@ -162,6 +167,17 @@ class Workload {
   Outcome guardedTransition(WorkloadState to, WorkloadGeneration expecting, const std::string& reason, Explanation* explain);
   Episode* currentEpisode() noexcept;
   Episode const* currentEpisode() const noexcept;
+  Episode* findEpisode(ExecutionEpisodeId id) noexcept;
+  Outcome answer(Outcome outcome, WorkloadState to, std::string detail, Explanation* explain) const;
+  Outcome stale(WorkloadGeneration expecting, Explanation* explain) const;
+  Outcome terminal(Explanation* explain) const;
+  Outcome checkReady(WorkloadState to, Explanation* explain) const;
+  Outcome commitSuccess(WorkloadGeneration expecting, const std::string& reason, const std::string& result, Explanation* explain);
+  Outcome cancelBeforeExecution(WorkloadGeneration expecting, Explanation* explain);
+  void dropVolatileProgress(Episode* ep) noexcept;
+  bool completionCriteriaMet() const noexcept;
+  bool olderThan(WorkloadState entered, std::uint32_t seconds) const noexcept;
+  bool leaseExpired() const noexcept;
   void record(WorkloadState from, WorkloadState to, const std::string& reason, Outcome outcome);
   bool contractSatisfied() const noexcept { return contract_.satisfied(); }
   bool depsReady() const noexcept { return deps_.ready(); }
@@ -190,7 +206,7 @@ class Workload {
   bool                  cancellationWasRejected_ = false;
   std::string           lastRestartReason_;
   ExecutionEpisodeId    lastSourceEpisode_;
-  std::uint64_t         episodeCounterForMigration_ = 2000;
+  bool                  authorityUnconfirmed_ = false;   // not durable: set when a coordinator takes over
   std::vector<Episode>  episodes_;
   std::vector<TransitionRecord> history_;
 };

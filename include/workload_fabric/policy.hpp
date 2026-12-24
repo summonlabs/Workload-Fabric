@@ -16,7 +16,7 @@ enum class RestartKind : std::uint8_t {
   ON_INFRASTRUCTURE_FAILURE = 3,
   ON_AMBIGUOUS_EXECUTION = 4,
   ALWAYS_WITH_LIMIT = 5,
-  MANUAL_ONLY = 6,
+  MANUAL_ONLY = 6,   // only with the restart reason "MANUAL"
 };
 std::string_view restartKindName(RestartKind k) noexcept;
 
@@ -41,7 +41,7 @@ std::string_view cancelRaceSemanticsName(CancelRaceSemantics s) noexcept;
 
 struct RestartPolicy {
   RestartKind kind = RestartKind::NEVER;
-  std::uint32_t maxRestarts = 0;                       // applies for ALWAYS_WITH_LIMIT
+  std::uint32_t maxRestarts = 0;                       // applies to every kind
   std::uint32_t maxRecoverySeconds = 0;                // 0 == unbounded
   bool carryProgressForward = true;
   bool carryCheckpoint = true;
@@ -76,6 +76,12 @@ struct Policy {
   CancelRaceSemantics cancelRace = CancelRaceSemantics::COMPLETION_FIRST;
   PolicyGeneration  generation;                       // fenced; advances on any policy edit
 };
+
+// False for values outside the enumerations: such a policy could never be read back.
+constexpr bool policyValid(const Policy& p) noexcept {
+  return p.restart.kind <= RestartKind::MANUAL_ONLY && p.completion.kind <= CompletionKind::EXPLICIT_FINALIZE &&
+      p.migration.eligibility <= MigrationEligibility::CHECKPOINT_AND_RESUME && p.cancelRace <= CancelRaceSemantics::COMPLETION_FIRST;
+}
 
 // Restart-limit predicate: false once count >= maxRestarts, i.e. the (count+1)th
 // restart is forbidden. Provably enforces 'max_restarts=N must not restart N+1 times'.
